@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Java runtime</title>
+  <!-- CheerpJ 5: WebAssembly JVM. Free for personal / open-source use; commercial use needs a CheerpJ licence. -->
+  <script src="https://cjrtnc.leaningtech.com/5.0/loader.js"></script>
+</head>
+<body>
+  <pre id="console"></pre>
+  <script>
+    /*
+     * Runs inside a hidden iframe. ?mode= picks how Java source is compiled:
+     *   ecj21  - Java 21 runtime + Eclipse compiler (compiler/ecj.jar), Java 21 language
+     *   ecj17  - Java 17 runtime + Eclipse compiler, Java 17 language
+     *   javac8 - Java 8 runtime + JDK 8 javac (compiler/tools-jdk8.jar), the setup JavaFiddle uses
+     * CheerpJ's runtimes don't include a compiler, so one is always loaded from this site (/app/ = site root).
+     * Every stage is reported to the parent page so failures can be diagnosed precisely.
+     */
+    (async () => {
+      const origin = location.origin
+      const post = (m) => parent.postMessage(m, origin)
+      const consoleEl = document.getElementById('console')
+      const take = () => { const t = consoleEl.textContent || ''; consoleEl.textContent = ''; return t }
+      const enc = new TextEncoder()
+      const mode = new URLSearchParams(location.search).get('mode') || 'ecj21'
+      const app = '/app' + new URL('compiler/', location.href).pathname
+      const ECJ = (level) => ({
+        version: level,
+        classpath: app + 'ecj.jar',
+        main: 'arena.ArenaCompiler',
+        args: (dir, verbose, libs) => [...(verbose ? ['--arena-verbose'] : []), '--arena-platform', app + 'jdk21-api.jar',
+          '-' + level, '-proc:none', '-nowarn', '-Xemacs', '-encoding', 'UTF-8', ...(libs.length ? ['-cp', libs.join(':')] : []), '-d', dir],
+      })
+      const MODES = {
+        ecj21: ECJ(21),
+        ecj17: ECJ(17),
+        javac8: {
+          version: 8,
+          classpath: app + 'tools-jdk8.jar',
+          main: 'com.sun.tools.javac.Main',
+          args: (dir, verbose, libs) => ['-d', dir, '-encoding', 'UTF-8', '-nowarn', '-proc:none', ...(libs.length ? ['-cp', libs.join(':')] : [])],
+        },
+      }
+      const cfg = MODES[mode]
+      let t = performance.now()
+      const stage = (name, ok, detail) => {
+        const now = performance.now()
+        post({ type: 'stage', mode, name, ok, ms: Math.round(now - t), detail: detail ? String(detail).slice(0, 600) : '' })
+        t = now
+      }
+      const fail = (name, reason, fatal) => { stage(name, false, reason); post({ type: 'unavailable', mode, stage: name, fatal: !!fatal, reason }) }
+
+      if (!cfg) return fail('config', 'Unknown mode ' + mode, true)
+      if (typeof cheerpjInit !== 'function') {
+        return fail('download', 'The CheerpJ runtime could not be downloaded from cjrtnc.leaningtech.com. A firewall, proxy, ad blocker or offline network is blocking it.', true)
+      }
+      stage('download', true)
+      try {
+        await cheerpjInit({ version: cfg.version, status: 'none' })
+        stage('start Java ' + cfg.version, true)
+      } catch (e) {
+        return fail('start Java ' + cfg.version, 'CheerpJ could not start Java ' + cfg.version + ': ' + e)
+      }
+
+      let n = 0
+      // extra jars served with the app (e.g. the test kit used by imported exercises)
+      const LIBS = { testkit: app + 'arena-testkit.jar' }
+      async function run(files, mainClass, verbose, libNames) {
+        const libs = (libNames || []).map((l) => LIBS[l]).filter(Boolean)
+        n += 1
+        const dir = '/files/r' + n + '/'
+        const paths = files.map((f) => {
+          const p = '/str/r' + n + '/' + f.path
+          cheerpjAddStringFile(p, enc.encode(f.content))
+          return p
+        })
+        take()
+        const t0 = performance.now()
+        const c = await cheerpjRunMain(cfg.main, cfg.classpath, ...cfg.args(dir, verbose, libs), ...paths)
+        const compileOutput = take()
+        if (c !== 0) return { status: 'COMPILE_ERROR', compileOutput, stdout: '', exitCode: c, durationMs: performance.now() - t0 }
+        if (!mainClass) return { status: 'OK', compileOutput, stdout: '', exitCode: 0, durationMs: performance.now() - t0 }
+        const t1 = performance.now()
+        const code = await cheerpjRunMain(mainClass, [dir, ...libs].join(':'))
+        const stdout = take()
+        return { status: code === 0 ? 'OK' : 'RUNTIME_ERROR', compileOutput, stdout, exitCode: code, durationMs: performance.now() - t1 }
+      }
+
+      // Probe: compile and run a tiny program before reporting ready.
+      try {
+        const src = cfg.version >= 17
+          ? 'public class Probe { record P(int v) {} public static void main(String[] a) { System.out.println("probe-ok " + new P(7).v()); } }'
+          : 'public class Probe { public static void main(String[] a) { System.out.println("probe-ok 7"); } }'
+        const r = await run([{ path: 'Probe.java', content: src }], null, true, [])
+        if (r.status !== 'OK') return fail('compile', 'The compiler ran but failed: ' + (r.compileOutput || ('exit code ' + r.exitCode)))
+        stage('compile', true, r.compileOutput.trim())
+        const r2 = await cheerpjRunMain('Probe', '/files/r' + n + '/')
+        const out = take()
+        if (r2 !== 0 || !out.includes('probe-ok 7')) return fail('run', 'Compiled code did not run (exit ' + r2 + '): ' + out)
+        stage('run', true)
+      } catch (e) {
+        return fail('compile', 'The compiler could not run in this browser: ' + e)
+      }
+
+      window.addEventListener('message', async (e) => {
+        if (e.origin !== origin || e.source !== parent || !e.data || e.data.type !== 'run') return
+        const { id, files, mainClass, libs } = e.data
+        let result
+        try {
+          result = await run(files, mainClass, false, libs)
+        } catch (err) {
+          result = { status: 'RUNTIME_ERROR', compileOutput: '', stdout: take(), exitCode: null, durationMs: 0, detail: String(err).slice(0, 300) }
+        }
+        post({ type: 'result', id, result })
+      })
+      post({ type: 'ready', mode })
+    })()
+  </script>
+</body>
+</html>
